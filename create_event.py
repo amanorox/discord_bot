@@ -4,12 +4,14 @@ import datetime
 import hashlib
 import json
 import os
+import tempfile
 import threading
 import time
 import traceback
 from pathlib import Path
 
 import discord
+import requests
 from agents import Agent, MaxTurnsExceeded, Runner, function_tool, set_default_openai_key
 import uvicorn
 from discord.ext import commands
@@ -57,10 +59,63 @@ MAX_REPLY_CHAIN_MESSAGES = 10
 MAX_REPLY_MESSAGE_CHARS = 5000
 MAX_TOOL_CALL_ROUNDS = 5
 
+DEFAULT_BROWSERLESS_URL = "https://production-sfo.browserless.io/content"
+
 # ---------- Web controller state ----------
 web_playback_state: dict = {"future": None}
 
 # ---------- OpenAI Agents SDK tools ----------
+
+
+def fetch_webpage_html(target_url: str) -> str:
+    """Fetch rendered HTML for target_url via the Browserless Content API."""
+    api_key = os.getenv("BROWSERLESS_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("環境変数 BROWSERLESS_API_KEY が未設定です。")
+
+    endpoint = os.getenv("BROWSERLESS_URL", DEFAULT_BROWSERLESS_URL).strip() or DEFAULT_BROWSERLESS_URL
+    try:
+        response = requests.post(
+            endpoint,
+            params={"token": api_key},
+            headers={
+                "Cache-Control": "no-cache",
+                "Content-Type": "application/json",
+            },
+            json={
+                "url": target_url,
+                "gotoOptions": {
+                    "waitUntil": "networkidle2",
+                    "timeout": 30000,
+                },
+            },
+            timeout=60,
+        )
+        response.raise_for_status()
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        raise RuntimeError(f"Browserless APIエラー (HTTP {status})") from exc
+    except requests.RequestException as exc:
+        safe_msg = str(exc).replace(api_key, "***")
+        raise RuntimeError(safe_msg) from exc
+
+    content_type = response.headers.get("content-type", "")
+    if "charset=" not in content_type.lower():
+        response.encoding = "utf-8"
+    return response.text
+
+
+def convert_html_to_markdown(html: str) -> str:
+    """Convert HTML content to normalized Markdown using Docling."""
+    from docling.document_converter import DocumentConverter
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        html_path = Path(tmp_dir) / "page.html"
+        html_path.write_text(html, encoding="utf-8")
+        doc = DocumentConverter().convert(html_path).document
+        text = doc.export_to_markdown()
+
+    return "\n".join(line for line in (x.strip() for x in text.splitlines()) if line)
 
 
 @function_tool
@@ -80,19 +135,20 @@ async def get_webpage(url: str) -> str:
 
     def fetch_and_extract() -> str:
         try:
-            from docling.document_converter import DocumentConverter
-        except Exception as exc:
-            return f"依存ライブラリの読み込みに失敗しました: {exc}"
-
-        try:
-            converter = DocumentConverter()
-            doc = converter.convert(target_url).document
-            # print(doc.export_to_markdown())
+            html = fetch_webpage_html(target_url)
         except Exception as exc:
             return f"Webページの取得に失敗しました: {exc}"
 
-        text = doc.export_to_markdown()
-        normalized = "\n".join(line for line in (x.strip() for x in text.splitlines()) if line)
+        if not html.strip():
+            return "本文を抽出できませんでした。"
+
+        try:
+            normalized = convert_html_to_markdown(html)
+        except ImportError as exc:
+            return f"依存ライブラリの読み込みに失敗しました: {exc}"
+        except Exception as exc:
+            return f"Markdownへの変換に失敗しました: {exc}"
+
         return normalized if normalized else "本文を抽出できませんでした。"
 
     return await asyncio.to_thread(fetch_and_extract)
